@@ -41,7 +41,59 @@ Respond with ONLY the model name (openai/gpt-5-nano, openai/gpt-5-mini, or opena
     # Default: gpt-5-nano
     return "openai/gpt-5-nano"
 
-def deepseak_chat(client: replicate.Client, msg : str, conversation_history : list[str]) -> str:
+def generate_suggestions(client: replicate.Client, user_msg: str, ai_response: str) -> list[str]:
+    """
+    Nano model yordamida keyingi savol uchun 3 ta taklif generatsiya qiladi
+    """
+    suggestions_prompt = f"""Based on this conversation, generate 3 short follow-up questions (max 50 characters each) the user might ask next.
+
+User: "{user_msg}"
+Assistant: "{ai_response[:500]}"
+
+Rules:
+- Each question on new line
+- Short and clear (max 50 chars)
+- Natural and relevant
+- In the same language as user's question
+
+Example format:
+How does this work?
+Show me an example
+What are alternatives?"""
+
+    suggestions_text = ""
+    for event in client.stream(
+        "openai/gpt-5-nano",
+        input={
+            "prompt": suggestions_prompt,
+            "system_prompt": "You generate 3 follow-up questions. One per line. Short and clear.",
+            "reasoning_effort": "minimal",
+            "verbosity": "low"
+        },
+    ):
+        suggestions_text += str(event)
+    
+    # Satrlarni ajratish va tozalash
+    lines = [line.strip() for line in suggestions_text.strip().split('\n') if line.strip()]
+    
+    # Faqat birinchi 3 tasini olish va 50 belgidan oshsa qisqartirish
+    suggestions = []
+    for line in lines[:3]:
+        # Raqamlar va bullet pointlarni olib tashlash
+        clean_line = line.lstrip('0123456789.-*• ').strip()
+        if clean_line and len(clean_line) > 5:  # Juda qisqa savollarni chiqarib tashlash
+            suggestions.append(clean_line[:70])  # Max 70 belgi
+    
+    # Agar 3 tadan kam bo'lsa, default taklif qo'shish
+    while len(suggestions) < 3:
+        defaults = ["Batafsil tushuntir", "Misol ko'rsat", "Davom et"]
+        for default in defaults:
+            if default not in suggestions and len(suggestions) < 3:
+                suggestions.append(default)
+    
+    return suggestions[:3]
+
+def deepseak_chat(client: replicate.Client, msg : str, conversation_history : list[str]) -> tuple[str, list[str], list[str]]:
     
     # 1. Birinchi gpt-5-nano dan qaysi model kerakligini so'raymiz
     selected_model = choose_model_with_ai(client, msg)
@@ -50,14 +102,29 @@ def deepseak_chat(client: replicate.Client, msg : str, conversation_history : li
     if len(conversation_history) > MAX_HISTORY:
         conversation_history = conversation_history[-MAX_HISTORY:]
     
+    # Conversation history ni Replicate API formatiga o'tkazish
+    formatted_messages = []
+    for msg_str in conversation_history:
+        if msg_str.startswith("User: "):
+            formatted_messages.append({
+                "role": "user",
+                "content": msg_str.replace("User: ", "", 1)
+            })
+        elif msg_str.startswith("Assistant: "):
+            formatted_messages.append({
+                "role": "assistant",
+                "content": msg_str.replace("Assistant: ", "", 1)
+            })
+    
     assistant_response = ""
-    sleep(2)
+    
+    sleep(60)  # Rate limit uchun kichik pauza
     # 2. Keyin tanlangan modeldan javob olamiz
     for event in client.stream(
         selected_model,
         input={
            "prompt": msg,
-            "messages": conversation_history,
+            "messages": formatted_messages,
             "verbosity": "medium",
             "image_input": [],
             "system_prompt": "You are a helpful assistant. Maximum response length is 4096 characters.",
@@ -67,5 +134,17 @@ def deepseak_chat(client: replicate.Client, msg : str, conversation_history : li
         chunk = str(event)
         assistant_response += chunk
     
+    # Tarixga yangi xabarlarni qo'shish
+    conversation_history.append(f"User: {msg}")
     conversation_history.append(f"Assistant: {assistant_response}")
-    return assistant_response[:4096], conversation_history
+    
+    # 3. Keyingi savol variantlarini generatsiya qilish (rate limit bo'lsa skip)
+    try:
+        sleep(5)  # Suggestions uchun pauza
+        suggestions = generate_suggestions(client, msg, assistant_response)
+    except Exception as e:
+        print(f"\033[33m[WARNING] Suggestions generation failed: {e}\033[0m")
+        # Default suggestions
+        suggestions = ["Batafsil tushuntir", "Misol ko'rsat", "Davom et"]
+    
+    return assistant_response[:4096], conversation_history, suggestions
